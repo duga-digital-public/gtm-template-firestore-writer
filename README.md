@@ -12,6 +12,14 @@ The tag stores a visitor's web session in Firestore, so it can be matched to an 
 
 Read the documents back with the [Firestore Campaign Reader](https://github.com/duga-digital-public/gtm-template-firestore-reader) or the [Firestore Client ID ad reader](https://github.com/duga-digital-public/gtm-template-firestore-client-id-reader). To have Firestore delete expired documents, add a TTL policy on the `timestamp_delete` field.
 
+## Conversion event rules
+
+Each document keeps a `conversion_event` field. By default the current event replaces the stored one. Add rows to **Conversion event rules** to change that for specific events:
+
+- **Never overwrite**: once this event is stored, later events don't replace it. For example, keep `book_appointment` once a visitor has booked.
+- **Only if empty**: this event is stored only when no conversion event is recorded yet. For example, `login`.
+- **Never store**: this event never becomes the conversion event. For example, `consent_update`.
+
 ## Setup
 
 1. Turn on Firestore (Native mode) in your Google Cloud project.

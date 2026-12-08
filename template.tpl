@@ -88,6 +88,46 @@ ___TEMPLATE_PARAMETERS___
     "selectItems": [],
     "simpleValueType": true,
     "help": "Scans Firestore documents and returns one where the name matches the CID provided. Use the \u003cstrong\u003eFirestore Campaign Reader - CID\u003c/strong\u003e variable."
+  },
+  {
+    "type": "SIMPLE_TABLE",
+    "name": "conversionEventRules",
+    "displayName": "Conversion event rules",
+    "simpleTableColumns": [
+      {
+        "defaultValue": "",
+        "displayName": "Event name",
+        "name": "eventName",
+        "type": "TEXT",
+        "isUnique": true,
+        "valueValidators": [
+          {
+            "type": "NON_EMPTY"
+          }
+        ]
+      },
+      {
+        "defaultValue": "NEVER_OVERWRITE",
+        "displayName": "Rule",
+        "name": "rule",
+        "type": "SELECT",
+        "selectItems": [
+          {
+            "value": "NEVER_OVERWRITE",
+            "displayValue": "Never overwrite"
+          },
+          {
+            "value": "ONLY_IF_EMPTY",
+            "displayValue": "Only if empty"
+          },
+          {
+            "value": "NEVER_STORE",
+            "displayValue": "Never store"
+          }
+        ]
+      }
+    ],
+    "help": "Controls which event is kept in the document\u0027s \u003ci\u003econversion_event\u003c/i\u003e field. By default the current event replaces the stored one.\u003cbr/\u003e\u003cbr/\u003e\u003cb\u003eNever overwrite\u003c/b\u003e: once this event is stored, later events don\u0027t replace it.\u003cbr/\u003e\u003cb\u003eOnly if empty\u003c/b\u003e: this event is stored only when no conversion event is recorded yet.\u003cbr/\u003e\u003cb\u003eNever store\u003c/b\u003e: this event never becomes the conversion event."
   }
 ]
 
@@ -101,7 +141,33 @@ ___SANDBOXED_JS_FOR_SERVER___
  *
  * This template writes the following parameters in a Firestore document:
  *
- * 
+ * Always written:
+ * - landing_page_url: page_location, with click identifiers removed
+ *   when ad_storage is denied
+ * - page_referrer
+ * - gcd, gcs: consent strings from the event
+ * - user_agent
+ * - client_id: from the cid query parameter
+ * - session_id: ga_session_id
+ * - timestamp_delete: expiry date, now plus the TTL in days
+ * - sessionAttributes: base64 session data for the Data Manager API
+ * - utm_campaign, utm_source, utm_medium, utm_term, utm_content and the
+ *   other campaign parameters found on the landing page URL
+ *
+ * Only when ad_storage is granted:
+ * - ip_address
+ * - gclid, gbraid, wbraid, dclid, fbclid, utm_id, impression_id, match_id
+ * - email: normalised and SHA-256 hashed; also used as the document ID
+ * - phone_number: SHA-256 hashed
+ *
+ * Also:
+ * - conversion_event: the current event, unless Conversion event rules
+ *   say otherwise
+ * - Every field of the previous document passed in Firestore CID Reader
+ *   (click identifiers only when ad_storage is granted)
+ *
+ * Nothing is written when the event has no consent string or both
+ * ad_storage and analytics_storage are denied.
  */
 
 /* ============================================================
@@ -401,12 +467,26 @@ for (let key in firestoreDocument) {
   }
 }
 
-// Current event wins over any previous conversion_event
-// login only sets conversion_event when none has been recorded yet
+// Conversion event: the current event replaces the stored one,
+// unless a row in Conversion event rules says otherwise
+function getEventRule(eventName) {
+  const rules = data.conversionEventRules || [];
+  for (let i = 0; i < rules.length; i++) {
+    if (rules[i].eventName === eventName) return rules[i].rule;
+  }
+  return null;
+}
+
 const currentEventName = eventData.event_name || eventData.event;
 const previousConversionEvent = firestoreDocument.conversion_event;
-const loginAllowed = currentEventName !== 'login' || !previousConversionEvent;
-if (currentEventName !== 'consent_update' && loginAllowed) {
+const currentRule = getEventRule(currentEventName);
+
+let storeConversionEvent = !!currentEventName;
+if (currentRule === 'NEVER_STORE') storeConversionEvent = false;
+if (currentRule === 'ONLY_IF_EMPTY' && previousConversionEvent) storeConversionEvent = false;
+if (previousConversionEvent && getEventRule(previousConversionEvent) === 'NEVER_OVERWRITE') storeConversionEvent = false;
+
+if (storeConversionEvent) {
   firestoreData.conversion_event = currentEventName;
 }
 
@@ -604,7 +684,74 @@ ___SERVER_PERMISSIONS___
 
 ___TESTS___
 
-scenarios: []
+scenarios:
+- name: No rules, the current event replaces the stored one
+  code: |-
+    runCode(baseData({}, 'book_appointment'));
+    assertThat(storedConversionEvent()).isEqualTo('purchase');
+    assertApi('gtmOnSuccess').wasCalled();
+- name: Never overwrite keeps the stored event
+  code: |-
+    const rules = [{eventName: 'book_appointment', rule: 'NEVER_OVERWRITE'}];
+    runCode(baseData({conversionEventRules: rules}, 'book_appointment'));
+    assertThat(storedConversionEvent()).isEqualTo('book_appointment');
+    assertApi('gtmOnSuccess').wasCalled();
+- name: Never overwrite still lets the event itself be stored
+  code: |-
+    eventName = 'book_appointment';
+    const rules = [{eventName: 'book_appointment', rule: 'NEVER_OVERWRITE'}];
+    runCode(baseData({conversionEventRules: rules}, 'purchase'));
+    assertThat(storedConversionEvent()).isEqualTo('book_appointment');
+- name: Only if empty is stored when nothing is recorded
+  code: |-
+    eventName = 'login';
+    const rules = [{eventName: 'login', rule: 'ONLY_IF_EMPTY'}];
+    runCode(baseData({conversionEventRules: rules}, undefined));
+    assertThat(storedConversionEvent()).isEqualTo('login');
+- name: Only if empty doesn't replace a stored event
+  code: |-
+    eventName = 'login';
+    const rules = [{eventName: 'login', rule: 'ONLY_IF_EMPTY'}];
+    runCode(baseData({conversionEventRules: rules}, 'purchase'));
+    assertThat(storedConversionEvent()).isEqualTo('purchase');
+- name: Never store leaves the stored event unchanged
+  code: |-
+    eventName = 'consent_update';
+    const rules = [{eventName: 'consent_update', rule: 'NEVER_STORE'}];
+    runCode(baseData({conversionEventRules: rules}, 'purchase'));
+    assertThat(storedConversionEvent()).isEqualTo('purchase');
+- name: Never store with nothing recorded stores no conversion event
+  code: |-
+    eventName = 'consent_update';
+    const rules = [{eventName: 'consent_update', rule: 'NEVER_STORE'}];
+    runCode(baseData({conversionEventRules: rules}, undefined));
+    assertThat(storedConversionEvent()).isUndefined();
+setup: |-
+  const JSON = require('JSON');
+
+  let eventName = 'purchase';
+  let capturedBody = null;
+
+  mock('getAllEventData', function() {
+    return {event_name: eventName, 'x-ga-gcs': 'G111', page_location: 'https://www.example.com/'};
+  });
+  mock('getRequestQueryParameter', function() { return '1234567890.1700000000'; });
+  mock('sendHttpRequest', function(url, options, body) {
+    capturedBody = body;
+    return {then: function(onSuccess) { return onSuccess(); }};
+  });
+
+  function baseData(extra, previousConversionEvent) {
+    const d = {projectId: 'example-project', collectionPath: 'sessions', timeToLiveDays: 28, documentId: ''};
+    if (previousConversionEvent) d.firestoreClientIdReader = {conversion_event: previousConversionEvent};
+    for (let k in extra) d[k] = extra[k];
+    return d;
+  }
+
+  function storedConversionEvent() {
+    const field = JSON.parse(capturedBody).fields.conversion_event;
+    return field ? field.stringValue : undefined;
+  }
 
 
 ___NOTES___
