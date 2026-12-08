@@ -1,0 +1,5 @@
+homepage: "https://dugadigital.com"
+documentation: "https://github.com/duga-digital-public/gtm-template-firestore-writer#readme"
+versions:
+  - sha: a27f04277dc9aa647d2f129c7522e42ccd7a8d0a
+    changeNotes: Initial release.
